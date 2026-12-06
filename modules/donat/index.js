@@ -23,6 +23,11 @@ import { DONAT_GAMES, GAME_BY_SLUG, markupKey } from "./catalog.js";
 const ORDER_TYPE = "donat";
 const PAY_WINDOW_MIN = 8;
 const CATALOG_TTL_MS = 3 * 60 * 1000;
+// StarsPaymee paket holatini ~20 soniyada yangilaydi: buyurtma va yetkazishdan oldin shundan eski katalog ishlatilmaydi
+const FRESH_MS = 20000;
+// Provayder bir paketni ketma-ket shuncha marta bajarmasa, paket vaqtincha sotuvdan olinadi
+const FAIL_STREAK = 2;
+const PAUSE_MS = 60 * 60 * 1000;
 const POLL_EVERY_MS = 5000;
 const POLL_MAX_MS = 20 * 60 * 1000;
 const DEFAULT_RATE = 12100;
@@ -121,6 +126,18 @@ export function registerDonatRoutes(app, ctx) {
   // ───────────────────────── katalog ─────────────────────────
   const catalogCache = new Map(); // slug -> { at, items:[{id,name,usdt}] }
 
+  // Ta'minotchi nosozligi (katalogda "bor" deydi, lekin buyurtmani bajarmaydi): ketma-ket xatodan keyin paketni to'xtatamiz
+  const failStreak = new Map(); // "slug|itemId" -> son
+  const pausedUntil = new Map(); // "slug|itemId" -> ms
+  const pkey = (slug, itemId) => `${slug}|${itemId}`;
+  const isPaused = (slug, itemId) => {
+    const t = pausedUntil.get(pkey(slug, itemId));
+    if (t && t > Date.now()) return true;
+    if (t) pausedUntil.delete(pkey(slug, itemId));
+    return false;
+  };
+  const liveItems = (slug, items) => items.filter((x) => !isPaused(slug, x.id));
+
   async function fetchProviderItems(game) {
     if (game.kind === "game") {
       const c = await partnerRequest(`/games/${encodeURIComponent(game.code)}/catalogue`);
@@ -181,7 +198,7 @@ export function registerDonatRoutes(app, ctx) {
     let items = [];
     let available = true;
     try {
-      items = await getItemsFast(game);
+      items = liveItems(game.slug, await getItemsFast(game));
     } catch {
       available = false;
     }
@@ -296,6 +313,8 @@ export function registerDonatRoutes(app, ctx) {
         WHERE order_id = $1`,
       [o.id, data.usdt_charged ?? null, secret]
     );
+    failStreak.delete(pkey(o.game_slug, o.item_id));
+    pausedUntil.delete(pkey(o.game_slug, o.item_id));
     if (upd.rowCount) {
       console.log(`✅ Donat #${o.id} yetkazildi (${o.provider_code} ${o.item_name})`);
       const who = o.kind === "game"
@@ -313,7 +332,22 @@ export function registerDonatRoutes(app, ctx) {
     return true;
   }
 
-  async function finishFailed(o, reason, { refunded = true } = {}) {
+  async function finishFailed(o, reason, { refunded = true, countStreak = true } = {}) {
+    if (countStreak) {
+      const k = pkey(o.game_slug, o.item_id);
+      const n = (failStreak.get(k) || 0) + 1;
+      failStreak.set(k, n);
+      if (n >= FAIL_STREAK && !isPaused(o.game_slug, o.item_id)) {
+        pausedUntil.set(k, Date.now() + PAUSE_MS);
+        const t =
+          `⏸ <b>Donat paketi vaqtincha to'xtatildi</b> · ${esc(projectName)}\n\n` +
+          `🕹 ${esc(GAME_BY_SLUG.get(o.game_slug)?.title || o.game_slug)}: ${esc(o.item_name)}\n` +
+          `Provayder ketma-ket ${n} ta buyurtmani bajarmadi (oxirgisi #${o.id}: ${esc(reason)}).\n` +
+          `Paket ${Math.round(PAUSE_MS / 60000)} daqiqa sotuvda ko'rinmaydi. Admin → Donat'dan qayta yuborish ishlayveradi.`;
+        notifyChannel(t, true);
+        notifyAdmins(t);
+      }
+    }
     await pool.query(`UPDATE orders SET status = 'failed' WHERE id = $1 AND status <> 'completed'`, [o.id]);
     await pool.query(
       `UPDATE donat_orders SET provider_status = 'failed', error = $2, updated_at = NOW() WHERE order_id = $1`,
@@ -378,20 +412,40 @@ export function registerDonatRoutes(app, ctx) {
 
   /** To'langan buyurtmani StarsPaymee'ga yuboradi. Bir buyurtma = bitta idempotency_key. */
   const delivering = new Set();
-  async function deliver(orderId) {
+  async function deliver(orderId, opts = {}) {
     if (delivering.has(orderId)) return;
     delivering.add(orderId);
     try {
-      return await deliverOnce(orderId);
+      return await deliverOnce(orderId, opts);
     } finally {
       delivering.delete(orderId);
     }
   }
 
-  async function deliverOnce(orderId) {
+  async function deliverOnce(orderId, { force = false } = {}) {
     const o = await loadOrder(orderId);
     if (!o || o.status !== "processing" || o.payment_status !== "paid") return;
     if (o.provider_order_id) return pollProvider(orderId);
+
+    // To'lov kelguncha (8 daqiqa) paket tugagan yoki to'xtatilgan bo'lishi mumkin: provayderga yubormasdan oldin tekshiramiz
+    if (!force) {
+      const game = GAME_BY_SLUG.get(o.game_slug);
+      let gone = isPaused(o.game_slug, o.item_id) ? "Paket vaqtincha to'xtatilgan (oxirgi buyurtmalar bajarilmagan)" : null;
+      if (!gone && game) {
+        try {
+          const items = await getItems(game, FRESH_MS);
+          if (!items.some((x) => x.id === o.item_id)) gone = "Paket provayderda tugagan";
+        } catch {
+          /* katalog olinmasa tekshiruvsiz davom etamiz: tugagan paketni provayder o'zi pul yechmasdan rad etadi */
+        }
+      }
+      if (gone) {
+        return finishFailed(o, `${gone}, provayderga yuborilmadi. Pul mijozda emas, bizda: qayta yuboring yoki qaytaring`, {
+          refunded: false,
+          countStreak: false,
+        });
+      }
+    }
 
     await pool.query(`UPDATE donat_orders SET attempts = attempts + 1, updated_at = NOW() WHERE order_id = $1`, [orderId]);
     const idem = `donat-${projectKey}-${orderId}`;
@@ -430,7 +484,7 @@ export function registerDonatRoutes(app, ctx) {
         console.warn(`⏳ Donat #${orderId} StarsPaymee vaqtincha (${st}): ${e.message}`);
         return;
       }
-      if (st === 402) return finishFailed(o, "StarsPaymee balansi yetarli emas", { refunded: false });
+      if (st === 402) return finishFailed(o, "StarsPaymee balansi yetarli emas", { refunded: false, countStreak: false });
       return finishFailed(o, e.message || `HTTP ${st}`, { refunded: st === 502 });
     }
 
@@ -538,12 +592,15 @@ export function registerDonatRoutes(app, ctx) {
       // Narx buyurtma paytida yangidan o'qiladi (eskirgan narx bilan sotmaslik)
       let items;
       try {
-        items = await getItems(game, 60000);
+        items = await getItems(game, FRESH_MS);
       } catch {
         return res.status(503).json({ success: false, error: "Hozir narxlarni olib bo'lmadi, birozdan keyin urinib ko'ring." });
       }
       const item = items.find((x) => x.id === itemId);
       if (!item) return res.status(400).json({ success: false, error: "Paket topilmadi yoki tugagan" });
+      if (isPaused(game.slug, item.id)) {
+        return res.status(400).json({ success: false, error: "Bu paket vaqtincha tugagan. Boshqa paketni tanlang yoki birozdan keyin urinib ko'ring." });
+      }
 
       let playerId = null;
       let playerName = null;
@@ -774,7 +831,7 @@ export function registerDonatRoutes(app, ctx) {
       );
       if (!r.rowCount) return res.status(409).json({ success: false, error: "Holat o'zgargan, sahifani yangilang" });
       await pool.query(`UPDATE donat_orders SET provider_order_id = NULL, provider_status = NULL, error = NULL WHERE order_id = $1`, [id]);
-      deliver(id).catch((e) => console.error(`❌ Donat #${id} admin qayta:`, e.message));
+      deliver(id, { force: true }).catch((e) => console.error(`❌ Donat #${id} admin qayta:`, e.message));
       res.json({ success: true });
     } catch (e) {
       res.status(500).json({ success: false, error: e.message });
@@ -833,7 +890,7 @@ export function registerDonatRoutes(app, ctx) {
         [orderId]
       );
     }
-    deliver(orderId).catch((e) => console.error(`❌ Donat #${orderId} admin yuborish:`, e.message));
+    deliver(orderId, { force: true }).catch((e) => console.error(`❌ Donat #${orderId} admin yuborish:`, e.message));
     return { itemName: o.item_name, playerId: o.player_id };
   }
 
