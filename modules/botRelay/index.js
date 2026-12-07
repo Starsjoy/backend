@@ -3,7 +3,7 @@
  *
  * 1) Mijoz botga oddiy xabar yozsa (buyruq emas) — xabar egasiga (@shavkatov_ff) bot chatida keladi.
  *    Egasi o'sha xabarga reply qilsa — javob bot orqali o'sha mijozga ketadi.
- *    Mijozga kuniga bir marta "xabaringiz qabul qilindi" javobi boradi.
+ *    Mijozga sutkada bir marta supportga yo'naltiruvchi javob boradi (StarsJoy: @StarsjoySupport, UzGets: @uzgets_jbot).
  * 2) Support agenti mijozga bot orqali yozmoqchi bo'lsa — faqat QORALAMA yaratadi
  *    (POST /api/agent/bot-draft). Mijozga xabar faqat egasi ✅ tugmasini bosgandan keyin ketadi.
  */
@@ -51,10 +51,23 @@ function userHeader(from, botName) {
   return `📩 <b>${esc(botName)}</b> ga mijoz yozdi\n${esc(name)} | ${esc(un)} | ID <code>${from.id}</code>`;
 }
 
-function ackText(lang) {
-  return String(lang || "").startsWith("ru")
-    ? "Ваше сообщение получено, скоро ответим."
-    : "Xabaringiz qabul qilindi, tez orada javob beramiz.";
+// Har bir loyiha mijozi faqat o'z supportini ko'radi
+function supportHandle(botName) {
+  return /uzgets/i.test(botName) ? "uzgets_jbot" : "StarsjoySupport";
+}
+
+function redirectMessage(lang, botName) {
+  const h = supportHandle(botName);
+  const ru = String(lang || "").startsWith("ru");
+  return {
+    text: ru
+      ? `Если есть вопрос по оплате или заказу, напишите в @${h}, там ответят быстрее.`
+      : `To'lov yoki buyurtma bo'yicha savol bo'lsa @${h} ga yozing, u yerda tezroq javob berishadi.`,
+    extra: {
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: [[{ text: ru ? "Написать в поддержку" : "Supportga yozish", url: `https://t.me/${h}` }]] },
+    },
+  };
 }
 
 /**
@@ -164,7 +177,12 @@ export function registerBotRelay(bot, { pool, botName, isBusy = () => false, adm
           await record(cp.message_id, from.id, "in");
         }
       }
-      // Avtomatik "qabul qilindi" javobi o'chirilgan (egasi qarori, 2026-11-11)
+      // Supportga yo'naltirish: sutkada bir marta, adminlarga emas (egasi qarori, 2026-12-07)
+      if (!n_ack && !adminIds.map(Number).includes(Number(from.id))) {
+        const r = redirectMessage(from.language_code, botName);
+        await ctx.reply(r.text, r.extra);
+        await record(null, from.id, "ack");
+      }
     } catch (e) {
       console.error("❌ bot relay (mijoz → egasi):", e.message);
     }
