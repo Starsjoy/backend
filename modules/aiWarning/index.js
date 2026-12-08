@@ -3,7 +3,7 @@
  *
  * Agent faqat RO'YXATGA QO'SHADI (POST /api/agent/ai-warning, AGENT_API_KEY). Hech narsa tasdiqlanmaydi,
  * yuborish faqat admin panelda egasi tomonidan. Backend agentga ishonmaydi va o'zi qayta tekshiradi:
- *  - buyurtma bor va hali to'lanmagan (expired/pending), oxirgi 3 kunda ochilgan;
+ *  - buyurtma bor va hali to'lanmagan (expired/pending), oxirgi 31 kunda ochilgan;
  *  - SMS daftarda bor (karta bizniki), hech qaysi buyurtmaga bog'lanmagan;
  *  - summa farqi 0 < |farq| <= 3%;
  *  - SMS vaqti buyurtma ochilganidan keyin 30 daqiqa ichida;
@@ -143,11 +143,11 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       const o = (
         await pool.query(
           `SELECT id, summ, payment_status, created_at, owner_user_id, order_type, type_amount FROM orders
-            WHERE id = $1 AND created_at > NOW() - INTERVAL '3 days'`,
+            WHERE id = $1 AND created_at > NOW() - INTERVAL '31 days'`,
           [orderId]
         )
       ).rows[0];
-      if (!o) throw new Error("buyurtma topilmadi (yoki 3 kundan eski)");
+      if (!o) throw new Error("buyurtma topilmadi (yoki 31 kundan eski)");
       if (o.payment_status === "paid") throw new Error("buyurtma allaqachon to'langan");
       // Mijoz shu mahsulotni keyin boshqa buyurtma bilan olgan bo'lsa — qo'shilmaydi (ikki marta yuborilmasin)
       const got = await pool.query(
