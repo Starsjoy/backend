@@ -819,8 +819,22 @@ export function registerDonatRoutes(app, ctx) {
       const id = Number(req.params.id);
       const o = await loadOrder(id);
       if (!o) return res.status(404).json({ success: false, error: "Topilmadi" });
-      if (o.payment_status !== "paid") return res.status(400).json({ success: false, error: "To'lanmagan" });
       if (o.status === "completed") return res.status(400).json({ success: false, error: "Allaqachon yetkazilgan" });
+      // Muddati o'tgan / to'lov kutilayotgan buyurtma: admin pul kelganini o'zi tekshirib, aniq tasdiqlasa yuboriladi
+      if (o.payment_status !== "paid") {
+        if (!["expired", "pending"].includes(o.status)) return res.status(400).json({ success: false, error: "Bu holatdagi buyurtmani yuborib bo'lmaydi" });
+        if (req.body?.confirm_unpaid !== true) return res.status(400).json({ success: false, error: "To'lov tasdiqlanmagan" });
+        const u = await pool.query(
+          `UPDATE orders SET payment_status = 'paid', status = 'processing'
+            WHERE id = $1 AND payment_status <> 'paid' AND status IN ('expired', 'pending') RETURNING id`,
+          [id]
+        );
+        if (!u.rowCount) return res.status(409).json({ success: false, error: "Holat o'zgargan, sahifani yangilang" });
+        console.log(`🛠 Donat #${id}: admin to'lovsiz (${o.status}) buyurtmani qo'lda yubordi`);
+        await pool.query(`UPDATE donat_orders SET provider_order_id = NULL, provider_status = NULL, error = NULL WHERE order_id = $1`, [id]);
+        deliver(id, { force: true }).catch((e) => console.error(`❌ Donat #${id} admin qo'lda:`, e.message));
+        return res.json({ success: true });
+      }
       if (o.status === "processing" && o.provider_order_id && o.provider_status !== "failed") {
         pollProvider(id);
         return res.json({ success: true, note: "StarsPaymee'da bajarilmoqda — kuzatuv yangilandi" });
