@@ -217,7 +217,19 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       const at = new Date(s.at);
       const base = old ? new Date(old.created_at) : new Date(o.created_at); // ko'chirishda vaqt eski buyurtmaga nisbatan
       const minutes = (at.getTime() - base.getTime()) / 60000;
-      if (minutes < -1 || minutes > WINDOW_MIN) throw new Error(`SMS vaqti buyurtmaga mos emas (${Math.round(minutes)} daq)`);
+      if (minutes < -15 || minutes > WINDOW_MIN) throw new Error(`SMS vaqti buyurtmaga mos emas (${Math.round(minutes)} daq)`);
+      if (minutes < -1) {
+        // To'lov buyurtmadan 1-15 daqiqa OLDIN kelgan (mijoz avvalgi buyurtmaga to'lab, keyin yangisini ochgan).
+        // Faqat summa kam bo'lmasa va o'sha paytda boshqa mijozning shunday summali buyurtmasi bo'lmasa qabul qilinadi.
+        if (diff < 0) throw new Error(`SMS vaqti buyurtmaga mos emas (${Math.round(minutes)} daq) va summa kam`);
+        const rival = await pool.query(
+          `SELECT id FROM orders WHERE id <> $1 AND owner_user_id::text <> $2::text
+             AND summ BETWEEN $3::numeric * 0.97 AND $3::numeric * 1.03
+             AND created_at BETWEEN $4::timestamptz - INTERVAL '30 minutes' AND $4::timestamptz LIMIT 1`,
+          [o.id, o.owner_user_id, amount, at]
+        );
+        if (rival.rows.length) throw new Error(`SMS vaqti buyurtmadan oldin (${Math.round(minutes)} daq), shu paytda boshqa mijozning #${rival.rows[0].id} buyurtmasi ham bor`);
+      }
 
       if (!old && (await amountTaken(amount, at, smsId))) throw new Error("bu summa shu paytda boshqa to'langan buyurtmaga ketgan");
       if (dryRun) {
