@@ -163,12 +163,22 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       if (o.payment_status === "paid") throw new Error("buyurtma allaqachon to'langan");
       // Mijoz shu mahsulotni keyin boshqa buyurtma bilan olgan bo'lsa — qo'shilmaydi (ikki marta yuborilmasin)
       const got = await pool.query(
-        `SELECT id FROM orders WHERE owner_user_id::text = $1::text AND id <> $2 AND status IN ('completed', 'delivered')
+        `SELECT id, summ, created_at FROM orders WHERE owner_user_id::text = $1::text AND id <> $2 AND status IN ('completed', 'delivered')
            AND order_type = $3 AND type_amount::text = $4::text
-           AND created_at BETWEEN $5::timestamptz - INTERVAL '1 hour' AND $5::timestamptz + INTERVAL '1 hour' LIMIT 1`,
+           AND created_at BETWEEN $5::timestamptz - INTERVAL '1 hour' AND $5::timestamptz + INTERVAL '1 hour'`,
         [o.owner_user_id, o.id, o.order_type, String(o.type_amount), o.created_at]
       );
-      if (got.rows.length) throw new Error(`mijozga shu mahsulot #${got.rows[0].id} bilan yetkazilgan`);
+      // Yetkazilgan buyurtmaning O'Z alohida to'lov SMS'i bo'lsa, bu ikkinchi (alohida) to'lov — qabul qilinadi.
+      // Aks holda (yoki balans usulida) ikki marta yetkazmaslik uchun rad etiladi.
+      for (const g of got.rows) {
+        if (bal || !Number.isInteger(smsId)) throw new Error(`mijozga shu mahsulot #${g.id} bilan yetkazilgan`);
+        const own = await ledger.query(
+          `SELECT 1 FROM sms_payments WHERE id <> $1 AND amount BETWEEN $2::numeric * 0.97 AND $2::numeric * 1.05
+             AND COALESCE(sms_time, received_at) BETWEEN $3::timestamptz - INTERVAL '1 minute' AND $3::timestamptz + INTERVAL '30 minutes' LIMIT 1`,
+          [smsId, Number(g.summ), g.created_at]
+        );
+        if (!own.rows.length) throw new Error(`mijozga shu mahsulot #${g.id} bilan yetkazilgan`);
+      }
 
       if (bal) return await addByBalance(o, bal, note, res);
 
