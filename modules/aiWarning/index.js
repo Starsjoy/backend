@@ -149,6 +149,7 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       const smsId = Number(req.body?.sms_id);
       const bal = req.body?.balance || null; // { card, amount, paid_at, proof }
       const note = String(req.body?.note || "").slice(0, 300);
+      const dryRun = req.body?.dry_run === true; // faqat tekshiruv: hech narsa yozilmaydi
       if (!Number.isInteger(orderId) || orderId <= 0) throw new Error("order_id noto'g'ri");
       if (!bal && (!Number.isInteger(smsId) || smsId <= 0)) throw new Error("sms_id noto'g'ri");
 
@@ -171,15 +172,15 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       // Yetkazilgan buyurtmaning O'Z alohida to'lov SMS'i bo'lsa, bu ikkinchi (alohida) to'lov — qabul qilinadi.
       // Aks holda (yoki balans usulida) ikki marta yetkazmaslik uchun rad etiladi.
       for (const g of got.rows) {
-        if (bal || !Number.isInteger(smsId)) throw new Error(`mijozga shu mahsulot #${g.id} bilan yetkazilgan`);
         const own = await ledger.query(
-          `SELECT 1 FROM sms_payments WHERE id <> $1 AND amount BETWEEN $2::numeric * 0.97 AND $2::numeric * 1.05
+          `SELECT 1 FROM sms_payments WHERE ($1::bigint IS NULL OR id <> $1::bigint) AND amount BETWEEN $2::numeric * 0.97 AND $2::numeric * 1.05
              AND COALESCE(sms_time, received_at) BETWEEN $3::timestamptz - INTERVAL '1 minute' AND $3::timestamptz + INTERVAL '30 minutes' LIMIT 1`,
-          [smsId, Number(g.summ), g.created_at]
+          [bal || !Number.isInteger(smsId) ? null : smsId, Number(g.summ), g.created_at]
         );
         if (!own.rows.length) throw new Error(`mijozga shu mahsulot #${g.id} bilan yetkazilgan`);
       }
 
+      if (bal && dryRun) return res.json({ ok: true, dry_run: true, source: "balance", note: "balans tekshiruvlari (SMS yo'qligi, dublikat) haqiqiy qo'shishda bajariladi" });
       if (bal) return await addByBalance(o, bal, note, res);
 
       const s = (
@@ -219,6 +220,11 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       if (minutes < -1 || minutes > WINDOW_MIN) throw new Error(`SMS vaqti buyurtmaga mos emas (${Math.round(minutes)} daq)`);
 
       if (!old && (await amountTaken(amount, at, smsId))) throw new Error("bu summa shu paytda boshqa to'langan buyurtmaga ketgan");
+      if (dryRun) {
+        const ex = await pool.query(`SELECT id FROM ai_payment_warnings WHERE order_id = $1 OR sms_id = $2 LIMIT 1`, [orderId, smsId]);
+        if (ex.rows.length) throw new Error("bu buyurtma yoki SMS ro'yxatda allaqachon bor");
+        return res.json({ ok: true, dry_run: true, diff, transfer_from: old ? old.id : null });
+      }
 
       const ins = await pool.query(
         `INSERT INTO ai_payment_warnings (order_id, sms_id, sms_amount, order_summ, card_last4, sms_at, note, source)
