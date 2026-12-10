@@ -61,14 +61,26 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
   }
 
   /** Shu summa shu vaqt atrofida biror loyihada to'langan buyurtmaga ketganmi */
-  async function amountTaken(amount, smsAt) {
-    const sql = `SELECT 1 FROM orders WHERE payment_status = 'paid' AND summ = $1
-                 AND created_at BETWEEN $2::timestamptz - INTERVAL '15 minutes' AND $2::timestamptz + INTERVAL '1 minute' LIMIT 1`;
+  /**
+   * Shu summa shu paytda boshqa to'langan buyurtmaga ketganmi.
+   * Yaqin vaqtdagi shu summali to'langan buyurtmalar soni shu summali BOSHQA SMS'lar sonidan ko'p bo'lsagina "band".
+   * (Masalan 11:58 da 11,600 li buyurtma o'z SMS'i bilan to'langan bo'lsa, 12:10 dagi 11,600 band hisoblanmaydi.)
+   */
+  async function amountTaken(amount, smsAt, smsId = null) {
+    const sql = `SELECT count(*)::int AS n FROM orders WHERE payment_status = 'paid' AND summ = $1
+                 AND created_at BETWEEN $2::timestamptz - INTERVAL '15 minutes' AND $2::timestamptz + INTERVAL '1 minute'`;
+    let paid = 0;
     for (const db of [pool, ...peers]) {
       const r = await db.query(sql, [amount, smsAt]);
-      if (r.rows.length) return true;
+      paid += Number(r.rows[0]?.n || 0);
     }
-    return false;
+    if (!paid) return false;
+    const other = await ledger.query(
+      `SELECT count(*)::int AS n FROM sms_payments WHERE amount = $1 AND ($3::bigint IS NULL OR id <> $3::bigint)
+         AND COALESCE(sms_time, received_at) BETWEEN $2::timestamptz - INTERVAL '15 minutes' AND $2::timestamptz + INTERVAL '15 minutes'`,
+      [amount, smsAt, smsId]
+    );
+    return paid > Number(other.rows[0]?.n || 0);
   }
 
   /** Shu SMS boshqa loyihaning AI Warning ro'yxatida ishlatilganmi (bitta to'lov ikki mijozga ketmasin) */
@@ -196,7 +208,7 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       const minutes = (at.getTime() - base.getTime()) / 60000;
       if (minutes < -1 || minutes > WINDOW_MIN) throw new Error(`SMS vaqti buyurtmaga mos emas (${Math.round(minutes)} daq)`);
 
-      if (!old && (await amountTaken(amount, at))) throw new Error("bu summa shu paytda boshqa to'langan buyurtmaga ketgan");
+      if (!old && (await amountTaken(amount, at, smsId))) throw new Error("bu summa shu paytda boshqa to'langan buyurtmaga ketgan");
 
       const ins = await pool.query(
         `INSERT INTO ai_payment_warnings (order_id, sms_id, sms_amount, order_summ, card_last4, sms_at, note, source)
