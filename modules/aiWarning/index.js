@@ -52,6 +52,8 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
     // Balans usuli: SMS kelmagan, to'lov karta qoldig'i farqi bilan isbotlangan (sms_id bo'sh)
     .then(() => pool.query(`ALTER TABLE ai_payment_warnings ALTER COLUMN sms_id DROP NOT NULL`))
     .then(() => pool.query(`ALTER TABLE ai_payment_warnings ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'sms'`))
+    // Farqni alohida to'lash: asosiy SMS'ga qo'shimcha (kam to'lab, keyin farqini yana to'lagan) SMS'lar
+    .then(() => pool.query(`ALTER TABLE ai_payment_warnings ADD COLUMN IF NOT EXISTS extra_sms_ids BIGINT[]`))
     .catch((e) => console.error("❌ ai_payment_warnings jadval:", e.message));
 
   function keyOk(req) {
@@ -91,6 +93,29 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
         if (r.rows.length) return r.rows[0].order_id;
       } catch {
         /* peer'da jadval bo'lmasligi mumkin */
+      }
+    }
+    return null;
+  }
+
+  /**
+   * SMS biror loyihaning AI Warning'ida ishlatilganmi: asosiy (sms_id) yoki qo'shimcha (extra_sms_ids).
+   * O'z bazasida ikkalasi, peer'larda sms_id (smsUsedElsewhere) + extra_sms_ids (ustun hali bo'lmasa o'tkaziladi).
+   */
+  async function smsInAnyWarning(smsId) {
+    const own = await pool.query(
+      `SELECT order_id FROM ai_payment_warnings WHERE sms_id = $1 OR $1::bigint = ANY(extra_sms_ids) LIMIT 1`,
+      [smsId]
+    );
+    if (own.rows.length) return own.rows[0].order_id;
+    const el = await smsUsedElsewhere(smsId);
+    if (el) return el;
+    for (const db of peers) {
+      try {
+        const r = await db.query(`SELECT order_id FROM ai_payment_warnings WHERE $1::bigint = ANY(extra_sms_ids) LIMIT 1`, [smsId]);
+        if (r.rows.length) return r.rows[0].order_id;
+      } catch {
+        /* peer'da ustun hali yo'q */
       }
     }
     return null;
@@ -150,6 +175,11 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       const bal = req.body?.balance || null; // { card, amount, paid_at, proof }
       const note = String(req.body?.note || "").slice(0, 300);
       const dryRun = req.body?.dry_run === true; // faqat tekshiruv: hech narsa yozilmaydi
+      // Mijoz kam to'lab, farqini alohida to'lagan bo'lsa: farq SMS'lari (asosiy SMS'dan keyin, shu kartaga)
+      const extraIds = Array.isArray(req.body?.extra_sms_ids) ? req.body.extra_sms_ids.map(Number) : [];
+      if (extraIds.length > 3 || extraIds.some((x) => !Number.isInteger(x) || x <= 0) || new Set(extraIds).size !== extraIds.length)
+        throw new Error("extra_sms_ids noto'g'ri (ko'pi bilan 3 ta, takrorsiz)");
+      if (extraIds.length && (req.body?.balance || extraIds.includes(smsId))) throw new Error("extra_sms_ids faqat sms_id bilan, asosiy SMS'dan boshqa");
       if (!Number.isInteger(orderId) || orderId <= 0) throw new Error("order_id noto'g'ri");
       if (!bal && (!Number.isInteger(smsId) || smsId <= 0)) throw new Error("sms_id noto'g'ri");
 
@@ -207,9 +237,51 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       if (s.order_id && !old) throw new Error("SMS boshqa buyurtmaga bog'langan");
       const elsewhere = await smsUsedElsewhere(smsId);
       if (elsewhere) throw new Error(`bu SMS boshqa loyihada #${elsewhere} buyurtmaga ishlatilgan`);
+      for (const db of [pool, ...peers]) {
+        let r = null;
+        try {
+          r = await db.query(`SELECT order_id FROM ai_payment_warnings WHERE $1::bigint = ANY(extra_sms_ids) LIMIT 1`, [smsId]);
+        } catch {
+          /* peer'da ustun hali yo'q */
+        }
+        if (r && r.rows.length) throw new Error(`bu SMS #${r.rows[0].order_id} buyurtmaga farq sifatida ishlatilgan`);
+      }
 
       const summ = Number(o.summ);
-      const amount = Number(s.amount);
+      // Farq SMS'lari: har biri daftarda, bog'lanmagan, shu kartaga, asosiy SMS'dan keyin 30 daqiqa ichida,
+      // buyurtmadan kichik, hech qaysi AI Warning'da ishlatilmagan va shu paytda boshqa to'langan buyurtmaga ketmagan.
+      let extraSum = 0;
+      const extraParts = [];
+      if (extraIds.length) {
+        if (old) throw new Error("extra_sms_ids ko'chirish bilan ishlamaydi");
+        if (Number(s.amount) >= summ) throw new Error("asosiy SMS o'zi yetarli, qo'shimcha SMS kerak emas");
+        const mainUsed = await smsInAnyWarning(smsId);
+        if (mainUsed) throw new Error(`asosiy SMS #${mainUsed} buyurtmaning AI Warning'ida ishlatilgan`);
+        for (const id of extraIds) {
+          const e = (
+            await ledger.query(
+              `SELECT id, amount, card_last4, order_id, COALESCE(sms_time, received_at) AS at FROM sms_payments WHERE id = $1`,
+              [id]
+            )
+          ).rows[0];
+          if (!e) throw new Error(`qo'shimcha SMS #${id} daftarda yo'q`);
+          if (e.order_id) throw new Error(`qo'shimcha SMS #${id} boshqa buyurtmaga bog'langan`);
+          if (String(e.card_last4) !== String(s.card_last4)) throw new Error(`qo'shimcha SMS #${id} boshqa kartaga tushgan`);
+          const gap = (new Date(e.at).getTime() - new Date(s.at).getTime()) / 60000;
+          if (gap < -1 || gap > WINDOW_MIN) throw new Error(`qo'shimcha SMS #${id} asosiy to'lovdan ${Math.round(gap)} daq farq qiladi`);
+          if (Number(e.amount) >= summ) throw new Error(`qo'shimcha SMS #${id} (${Number(e.amount)}) farq emas, alohida to'lov`);
+          const used = await smsInAnyWarning(id);
+          if (used) throw new Error(`qo'shimcha SMS #${id} #${used} buyurtmaning AI Warning'ida ishlatilgan`);
+          if (await amountTaken(Number(e.amount), new Date(e.at), id)) throw new Error(`qo'shimcha SMS #${id} summasi shu paytda boshqa to'langan buyurtmaga ketgan`);
+          extraSum += Number(e.amount);
+          extraParts.push(`#${id} ${Number(e.amount)}`);
+        }
+        // Qo'shimcha to'lov faqat yetmagan farqni qoplaydi (ozgina ortig'i bilan), boshqa buyurtmaning alohida to'lovi emas
+        const gapNeed = summ - Number(s.amount);
+        const slack = Math.max(Math.round(summ * MAX_DIFF_RATIO), 2000);
+        if (extraSum > gapNeed + slack) throw new Error(`qo'shimcha to'lov (${extraSum}) farqdan (${gapNeed}) ancha ko'p, alohida to'lov bo'lishi mumkin`);
+      }
+      const amount = Number(s.amount) + extraSum;
       const diff = amount - summ;
       // Aniq teng summa ham qabul qilinadi (masalan mijoz yangi buyurtma ochib, eskisi eskirgan)
       if (diff < 0 && -diff > summ * MAX_DIFF_RATIO) throw new Error(`${-diff} so'm kam to'langan, 3% dan ko'p`); // ortiqcha to'lov istalgan miqdorda
@@ -231,23 +303,24 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
         if (rival.rows.length) throw new Error(`SMS vaqti buyurtmadan oldin (${Math.round(minutes)} daq), shu paytda boshqa mijozning #${rival.rows[0].id} buyurtmasi ham bor`);
       }
 
-      if (!old && (await amountTaken(amount, at, smsId))) throw new Error("bu summa shu paytda boshqa to'langan buyurtmaga ketgan");
+      if (!old && (await amountTaken(Number(s.amount), at, smsId))) throw new Error("bu summa shu paytda boshqa to'langan buyurtmaga ketgan");
       if (dryRun) {
         const ex = await pool.query(`SELECT id FROM ai_payment_warnings WHERE order_id = $1 OR sms_id = $2 LIMIT 1`, [orderId, smsId]);
         if (ex.rows.length) throw new Error("bu buyurtma yoki SMS ro'yxatda allaqachon bor");
-        return res.json({ ok: true, dry_run: true, diff, transfer_from: old ? old.id : null });
+        return res.json({ ok: true, dry_run: true, diff, transfer_from: old ? old.id : null, extra_sms_ids: extraIds });
       }
 
       const ins = await pool.query(
-        `INSERT INTO ai_payment_warnings (order_id, sms_id, sms_amount, order_summ, card_last4, sms_at, note, source)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `INSERT INTO ai_payment_warnings (order_id, sms_id, sms_amount, order_summ, card_last4, sms_at, note, source, extra_sms_ids)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT DO NOTHING RETURNING id`,
         [orderId, smsId, amount, summ, s.card_last4, at,
-         [old ? `↪️ eski #${old.id} to'lovi (u yetkazilmagan)` : "", note].filter(Boolean).join(" | ") || null,
-         old ? "transfer" : "sms"]
+         [old ? `↪️ eski #${old.id} to'lovi (u yetkazilmagan)` : "",
+          extraIds.length ? `➕ ${Number(s.amount)} + farq ${extraParts.join(", ")}` : "", note].filter(Boolean).join(" | ") || null,
+         old ? "transfer" : "sms", extraIds.length ? extraIds : null]
       );
       if (!ins.rows.length) throw new Error("bu buyurtma yoki SMS ro'yxatda allaqachon bor");
-      res.json({ ok: true, id: ins.rows[0].id, diff, transfer_from: old ? old.id : null });
+      res.json({ ok: true, id: ins.rows[0].id, diff, transfer_from: old ? old.id : null, extra_sms_ids: extraIds });
     } catch (e) {
       res.status(400).json({ error: e.message });
     }
