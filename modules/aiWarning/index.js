@@ -175,6 +175,7 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
       const bal = req.body?.balance || null; // { card, amount, paid_at, proof }
       const note = String(req.body?.note || "").slice(0, 300);
       const dryRun = req.body?.dry_run === true; // faqat tekshiruv: hech narsa yozilmaydi
+      const transferFrom = req.body?.transfer_from ? Number(req.body.transfer_from) : null; // eski yetkazilmagan buyurtma (6 soatdan eski bo'lsa ham)
       // Mijoz kam to'lab, farqini alohida to'lagan bo'lsa: farq SMS'lari (asosiy SMS'dan keyin, shu kartaga)
       const extraIds = Array.isArray(req.body?.extra_sms_ids) ? req.body.extra_sms_ids.map(Number) : [];
       if (extraIds.length > 3 || extraIds.some((x) => !Number.isInteger(x) || x <= 0) || new Set(extraIds).size !== extraIds.length)
@@ -220,6 +221,55 @@ export function registerAiWarning(app, { pool, adminAuth, ledgerEnvFile = "", pe
         )
       ).rows[0];
       if (!s) throw new Error("SMS daftarda yo'q");
+
+      // Aniq ko'chirish (transfer_from): eski buyurtma yetkazilmagan (masalan username topilmadi), to'lovi o'sha buyurtmaning
+      // AI Warning yozuvida yoki SMS'ida turibdi. Mijoz to'g'ri ma'lumot bilan xuddi shu mahsulotga yangi buyurtma ochgan.
+      if (transferFrom) {
+        if (extraIds.length) throw new Error("extra_sms_ids ko'chirish (transfer_from) bilan ishlamaydi");
+        if (!Number.isInteger(transferFrom) || transferFrom <= 0 || transferFrom === orderId) throw new Error("transfer_from noto'g'ri");
+        const old = (
+          await pool.query(
+            `SELECT id, summ FROM orders WHERE id = $1 AND owner_user_id::text = $2::text
+               AND payment_status = 'paid' AND status IN ('processing', 'failed', 'error', 'awaiting_customer')
+               AND order_type = $3 AND type_amount::text = $4::text AND created_at > NOW() - INTERVAL '31 days'`,
+            [transferFrom, o.owner_user_id, o.order_type, String(o.type_amount)]
+          )
+        ).rows[0];
+        if (!old) throw new Error("transfer_from: eski buyurtma topilmadi (shu mijozniki, to'langan, yetkazilmagan, xuddi shu mahsulot, 31 kun ichida; holati processing/failed/error/awaiting_customer bo'lishi kerak)");
+        const w = (await pool.query(`SELECT id FROM ai_payment_warnings WHERE order_id = $1 AND sms_id = $2`, [old.id, smsId])).rows[0];
+        if (!w && Number(s.order_id) !== old.id) throw new Error("transfer_from: bu SMS eski buyurtmaga tegishli emas");
+        const elsewhere = await smsUsedElsewhere(smsId);
+        if (elsewhere) throw new Error(`bu SMS boshqa loyihada #${elsewhere} buyurtmaga ishlatilgan`);
+        const summ = Number(o.summ);
+        const amount = Number(s.amount);
+        const diff = amount - summ;
+        if (diff < 0 && -diff > summ * MAX_DIFF_RATIO) throw new Error(`${-diff} so'm kam to'langan, 3% dan ko'p`);
+        if (dryRun) return res.json({ ok: true, dry_run: true, diff, transfer_from: old.id });
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+          if (w) {
+            await client.query(
+              `UPDATE ai_payment_warnings SET status = 'moved', sms_id = NULL, note = COALESCE(note, '') || $2 WHERE id = $1`,
+              [w.id, ` | ↪️ to'lov #${orderId} ga ko'chirildi`]
+            );
+          }
+          const ins = await client.query(
+            `INSERT INTO ai_payment_warnings (order_id, sms_id, sms_amount, order_summ, card_last4, sms_at, note, source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'transfer') ON CONFLICT DO NOTHING RETURNING id`,
+            [orderId, smsId, amount, summ, s.card_last4, new Date(s.at),
+             [`↪️ eski #${old.id} to'lovi (u yetkazilmagan)`, note].filter(Boolean).join(" | ")]
+          );
+          if (!ins.rows.length) throw new Error("bu buyurtma ro'yxatda allaqachon bor");
+          await client.query("COMMIT");
+          return res.json({ ok: true, id: ins.rows[0].id, diff, transfer_from: old.id });
+        } catch (e) {
+          await client.query("ROLLBACK").catch(() => {});
+          throw e;
+        } finally {
+          client.release();
+        }
+      }
 
       // Ko'chirish: to'lov shu mijozning yetkazilmagan eski buyurtmasida turibdi (masalan username noto'g'ri edi),
       // mijoz to'g'ri ma'lumot bilan xuddi shu mahsulotga yangi buyurtma ochgan
