@@ -329,7 +329,7 @@ bot.start(async (ctx) => {
     const req = await peekDonatLogin(pool, donatRid).catch(() => null);
     const ru = req?.lang === 'ru' || (!req && (await botLang(userId)) === 'ru');
     if (!req) {
-      return await safeReply(ctx, ru ? 'Ссылка для входа устарела. Вернитесь на сайт и нажмите «Купить» ещё раз.' : "Kirish havolasi eskirgan. Saytga qaytib, «Sotib olish»ni qayta bosing.");
+      return await safeReply(ctx, ru ? 'Ссылка для входа устарела. Вернитесь на сайт и нажмите кнопку оплаты ещё раз.' : "Kirish havolasi eskirgan. Saytga qaytib, to'lash tugmasini qayta bosing.");
     }
     return await safeReply(
       ctx,
@@ -434,7 +434,7 @@ bot.action(/^dlok_([A-Za-z0-9_-]{20,32})$/, async (ctx) => {
     // mijoz boshlagan brauzer oynasida o'zi davom etadi
     const text = req
       ? (ru ? '✅ Вы вошли. Вернитесь в браузер, где открыт сайт: покупка продолжится автоматически.' : "✅ Kirdingiz. Sayt ochiq turgan brauzerga qayting, xarid o'zi davom etadi.")
-      : (ru ? 'Ссылка для входа устарела. Вернитесь на сайт и нажмите «Купить» ещё раз.' : "Kirish havolasi eskirgan. Saytga qaytib, «Sotib olish»ni qayta bosing.");
+      : (ru ? 'Ссылка для входа устарела. Вернитесь на сайт и нажмите кнопку оплаты ещё раз.' : "Kirish havolasi eskirgan. Saytga qaytib, to'lash tugmasini qayta bosing.");
     await ctx.editMessageText(text).catch(() => ctx.reply(text).catch(() => {}));
   } catch (err) {
     console.error('❌ Donat kirish tasdig\'i:', err.message);
