@@ -7513,6 +7513,9 @@ const donatApi = registerDonatRoutes(app, {
     const c = getPublicPaymentInfo();
     return { number: c.payment_card_number, name: c.payment_card_name, brand: c.payment_brand, type: c.payment_card_type };
   },
+  botUsername: "StarsjoyBot",
+  allowedHosts: ["starsjoy.uz"],
+  resolveUser: (req) => webAuth.resolveUser(req),
 });
 registerPaymeePremiumRoutes(app, paymeePremiumCtx);
 registerRobynhoodAdminRoutes(app, { pool, adminAuth });

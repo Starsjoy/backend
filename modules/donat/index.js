@@ -19,6 +19,7 @@
 import crypto from "crypto";
 import { partnerRequest, paymeeConfigured, getPaymeeBalance } from "../paymeeClient/index.js";
 import { DONAT_GAMES, GAME_BY_SLUG, markupKey } from "./catalog.js";
+import { createDonatAuth, publicUser } from "./tgAuth.js";
 
 const ORDER_TYPE = "donat";
 const PAY_WINDOW_MIN = 8;
@@ -35,6 +36,8 @@ const DEFAULT_RATE = 12100;
 const SETTING = {
   enabled: "donat_enabled",
   rate: "donat_usdt_rate",
+  // "true" bo'lsa saytdan buyurtma faqat Telegram orqali kirgandan keyin (kod botga ham yuboriladi)
+  requireLogin: "donat_require_login",
 };
 
 // Newbie Offer, First Purchase Pack, First Top-Up Bonus va h.k.
@@ -56,6 +59,9 @@ export function registerDonatRoutes(app, ctx) {
     projectName = "StarsJoy",
     projectKey = "sj",
     getCard, // () => { number, name, brand, type } — mijozga ko'rsatiladigan faol karta (loyihada har xil)
+    botUsername = "StarsjoyBot", // saytdagi "Telegram orqali kirish" shu botga olib boradi
+    allowedHosts = ["starsjoy.uz"], // bot "saytga qaytish" tugmasi uchun
+    resolveUser: fallbackUser, // ixtiyoriy: Mini App initData / brauzer sessiyasi
   } = ctx;
 
   // ───────────────────────── jadval ─────────────────────────
@@ -90,6 +96,10 @@ export function registerDonatRoutes(app, ctx) {
         delivered_at TIMESTAMPTZ
       )`);
     await pool.query(`ALTER TABLE donat_orders ADD COLUMN IF NOT EXISTS server_id TEXT`);
+    // Telegram orqali kirgan xaridor: kod/holat botga yuboriladi, "Mening buyurtmalarim" shu bo'yicha
+    await pool.query(`ALTER TABLE donat_orders ADD COLUMN IF NOT EXISTS tg_user_id BIGINT`);
+    await pool.query(`ALTER TABLE donat_orders ADD COLUMN IF NOT EXISTS tg_notified_at TIMESTAMPTZ`);
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_donat_orders_tg_user ON donat_orders (tg_user_id, created_at)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_donat_orders_created ON donat_orders (created_at)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS idx_donat_orders_ip ON donat_orders (ip, created_at)`);
   })().catch((e) => console.error("❌ donat_orders jadval:", e.message));
@@ -99,7 +109,7 @@ export function registerDonatRoutes(app, ctx) {
   let settingsAt = 0;
   async function getSettings(force = false) {
     if (!force && settingsCache && Date.now() - settingsAt < 30000) return settingsCache;
-    const keys = [SETTING.enabled, SETTING.rate, ...DONAT_GAMES.map(markupKey)];
+    const keys = [SETTING.enabled, SETTING.rate, SETTING.requireLogin, ...DONAT_GAMES.map(markupKey)];
     const r = await pool.query(`SELECT key, value FROM settings WHERE key = ANY($1)`, [keys]);
     const m = Object.fromEntries(r.rows.map((x) => [x.key, x.value]));
     const markups = {};
@@ -110,6 +120,7 @@ export function registerDonatRoutes(app, ctx) {
     const rate = Number(m[SETTING.rate]);
     settingsCache = {
       enabled: m[SETTING.enabled] === "true",
+      requireLogin: m[SETTING.requireLogin] === "true",
       rate: Number.isFinite(rate) && rate > 1000 ? rate : DEFAULT_RATE,
       markups,
     };
@@ -298,6 +309,37 @@ export function registerDonatRoutes(app, ctx) {
   // ───────────────────────── yetkazish ─────────────────────────
   const polling = new Set();
 
+  /** Telegram orqali kirgan xaridorga: kod (gift card) yoki "tushdi" xabari botda. Bir marta. */
+  const BUYER_TXT = {
+    uz: { done: "✅ Donat yetkazildi", code: "🎟️ Kodingiz", link: "🔗 Aktivatsiya havolasi", redeem: "Kodni roblox.com/redeem sahifasida kiriting. Uni hech kimga bermang.", linkH: "Havolani oching va ko'rsatmaga amal qiling. Uni hech kimga bermang.", game: "akkauntingizga tushdi", order: "Buyurtma" },
+    ru: { done: "✅ Донат доставлен", code: "🎟️ Ваш код", link: "🔗 Ссылка активации", redeem: "Введите код на roblox.com/redeem. Никому его не передавайте.", linkH: "Откройте ссылку и следуйте инструкции. Никому её не передавайте.", game: "зачислено на ваш аккаунт", order: "Заказ" },
+    en: { done: "✅ Top-up delivered", code: "🎟️ Your code", link: "🔗 Activation link", redeem: "Redeem it at roblox.com/redeem. Do not share it.", linkH: "Open the link and follow the steps. Do not share it.", game: "added to your account", order: "Order" },
+  };
+  async function notifyBuyer(o, secret) {
+    try {
+      if (!o.tg_user_id) return;
+      const claim = await pool.query(
+        `UPDATE donat_orders SET tg_notified_at = NOW() WHERE order_id = $1 AND tg_notified_at IS NULL RETURNING order_id`,
+        [o.id]
+      );
+      if (!claim.rowCount) return;
+      const L = BUYER_TXT[o.lang] || BUYER_TXT.uz;
+      const title = GAME_BY_SLUG.get(o.game_slug)?.title || o.game_slug;
+      const sec = secret || o.secret;
+      let text = `${L.done}\n\n🕹 ${esc(title)}: ${esc(o.item_name)}\n${esc(L.order)} #${o.id}`;
+      if (o.kind === "giftcard" && sec) {
+        text += /^https?:\/\//i.test(sec)
+          ? `\n\n${L.link}:\n${esc(sec)}\n\n${L.linkH}`
+          : `\n\n${L.code}:\n<code>${esc(sec)}</code>\n\n${L.redeem}`;
+      } else if (o.player_id) {
+        text += `\n\n👤 ID ${esc(o.player_id)}${o.server_id ? ` (${esc(o.server_id)})` : ""}: ${L.game}`;
+      }
+      await bot.telegram.sendMessage(Number(o.tg_user_id), text, { parse_mode: "HTML", disable_web_page_preview: true });
+    } catch (e) {
+      console.error(`⚠️ Donat #${o.id} xaridorga xabar:`, e.message);
+    }
+  }
+
   async function finishCompleted(o, data) {
     const secret = o.kind === "giftcard" ? (Array.isArray(data.codes) && data.codes[0]) || null : null;
     if (o.kind === "giftcard" && !secret) return false; // kod hali tayyor emas
@@ -317,6 +359,7 @@ export function registerDonatRoutes(app, ctx) {
     pausedUntil.delete(pkey(o.game_slug, o.item_id));
     if (upd.rowCount) {
       console.log(`✅ Donat #${o.id} yetkazildi (${o.provider_code} ${o.item_name})`);
+      notifyBuyer(o, secret);
       const who = o.kind === "game"
         ? `${esc(o.player_id)}${o.server_id ? ` (${esc(o.server_id)})` : ""}${o.player_name ? ` · ${esc(o.player_name)}` : ""}`
         : "kod/havola mijozga berildi";
@@ -537,13 +580,57 @@ export function registerDonatRoutes(app, ctx) {
   setInterval(sweep, 60000);
 
   // ───────────────────────── public API ─────────────────────────
+  // ───────────────────────── Telegram orqali kirish va "Mening buyurtmalarim" ─────────────────────────
+  const auth = createDonatAuth({ pool, botUsername, allowedHosts, fallbackUser });
+  auth.register(app, { limiter: searchLimiter });
+
+  app.get("/api/donat/my-orders", async (req, res) => {
+    try {
+      await ready;
+      res.set("Cache-Control", "no-store");
+      const user = await auth.resolveUser(req).catch(() => null);
+      if (!user) return res.status(401).json({ success: false, code: "LOGIN_REQUIRED" });
+      const r = await pool.query(
+        `SELECT o.id, o.summ, o.status, o.created_at, d.token, d.game_slug, d.kind, d.item_name, d.player_id,
+                d.server_id, d.player_name, d.secret, d.delivered_at
+           FROM donat_orders d JOIN orders o ON o.id = d.order_id
+          WHERE d.tg_user_id = $1 AND o.created_at > NOW() - INTERVAL '180 days'
+          ORDER BY o.id DESC LIMIT 30`,
+        [Number(user.id)]
+      );
+      const orders = r.rows
+        // to'lanmay eskirgan / bekor qilinganlar ro'yxatni to'ldirmasin
+        .filter((o) => !["expired", "cancelled"].includes(o.status) || o.delivered_at)
+        .map((o) => {
+          const game = GAME_BY_SLUG.get(o.game_slug);
+          const state =
+            o.status === "completed" ? "delivered"
+            : o.status === "processing" ? "delivering"
+            : o.status === "failed" || o.status === "error" ? "problem"
+            : o.status === "pending" ? "awaiting_payment"
+            : "expired";
+          return {
+            token: o.token, order_id: o.id, amount: o.summ, state, created_at: o.created_at, delivered_at: o.delivered_at,
+            game: game?.title || o.game_slug, game_slug: o.game_slug, item: o.item_name,
+            player_id: o.player_id, server_id: o.server_id, player_name: o.player_name,
+            link: state === "delivered" && o.kind === "giftcard" ? o.secret : null,
+            secret_kind: o.kind === "giftcard" ? game?.secretKind || "code" : null,
+          };
+        });
+      res.json({ success: true, user: publicUser(user), orders });
+    } catch (e) {
+      console.error("❌ /api/donat/my-orders:", e.message);
+      res.status(500).json({ success: false });
+    }
+  });
+
   app.get("/api/donat/catalog", async (_req, res) => {
     try {
       await ready;
       const s = await getSettings();
       const games = await Promise.all(DONAT_GAMES.map((g) => publicGame(g, s)));
       res.set("Cache-Control", "no-cache"); // yoqish/o'chirish darhol ko'rinsin (narxlar serverda keshlanadi)
-      res.json({ success: true, enabled: s.enabled && paymeeConfigured(), pay_window_min: PAY_WINDOW_MIN, games });
+      res.json({ success: true, enabled: s.enabled && paymeeConfigured(), login_required: s.requireLogin, pay_window_min: PAY_WINDOW_MIN, games });
     } catch (e) {
       console.error("❌ /api/donat/catalog:", e.message);
       res.status(500).json({ success: false, error: "Server xatosi" });
@@ -579,6 +666,10 @@ export function registerDonatRoutes(app, ctx) {
       const contact = cleanText(req.body?.contact, 64) || null;
       const lang = ["uz", "ru", "en"].includes(req.body?.lang) ? req.body.lang : "uz";
       const ip = clientIp(req);
+      const buyer = await auth.resolveUser(req).catch(() => null);
+      if (s.requireLogin && !buyer) {
+        return res.status(401).json({ success: false, code: "LOGIN_REQUIRED", error: "Telegram orqali kiring" });
+      }
 
       const open = await pool.query(
         `SELECT COUNT(*)::int AS c FROM donat_orders d JOIN orders o ON o.id = d.order_id
@@ -655,10 +746,11 @@ export function registerDonatRoutes(app, ctx) {
         order = r.rows[0];
         await client.query(
           `INSERT INTO donat_orders (order_id, token, site, game_slug, provider_code, kind, item_id, item_name,
-                                     player_id, player_name, contact, lang, ip, usdt_price, usdt_rate, markup_percent, card_last4, server_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
-          [order.id, token, site, game.slug, game.code, game.kind, item.id, item.name, playerId, playerName, contact, lang, ip,
-           item.usdt, s.rate, markup, String(card.number).replace(/\D/g, "").slice(-4), serverId]
+                                     player_id, player_name, contact, lang, ip, usdt_price, usdt_rate, markup_percent, card_last4, server_id, tg_user_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+          [order.id, token, site, game.slug, game.code, game.kind, item.id, item.name, playerId, playerName,
+           contact || (buyer?.username ? `@${buyer.username}` : null), lang, ip,
+           item.usdt, s.rate, markup, String(card.number).replace(/\D/g, "").slice(-4), serverId, buyer ? Number(buyer.id) : null]
         );
         await client.query("COMMIT");
       } catch (e) {

@@ -11,6 +11,7 @@ import { maybeSendDebtNotice } from './modules/notifications/debtNotice.js';
 import { handleSourceStart } from './modules/sources/index.js';
 import { loadSettings } from './modules/settings/index.js';
 import { issueLoginLink } from './modules/webAuth/index.js';
+import { parseDonatLoginPayload, peekDonatLogin, claimDonatLogin, safeReturnUrl } from './modules/donat/tgAuth.js';
 import { getUserAppLanguage } from './modules/notifications/orderExpiredMessages.js';
 const { Pool } = pg;
 
@@ -321,6 +322,24 @@ bot.start(async (ctx) => {
     console.error("❌ Userni DB ga yozishda xato:", err.message || err);
   }
 
+  // Donat sayti (starsjoy.uz/donat): "Telegram orqali kirish" — avval tasdiqlash tugmasi
+  // (begona odam yuborgan havola bilan bexosdan kirib qolmaslik uchun)
+  const donatRid = parseDonatLoginPayload(startPayload);
+  if (donatRid) {
+    const req = await peekDonatLogin(pool, donatRid).catch(() => null);
+    const ru = req?.lang === 'ru' || (!req && (await botLang(userId)) === 'ru');
+    if (!req) {
+      return await safeReply(ctx, ru ? 'Ссылка для входа устарела. Вернитесь на сайт и нажмите «Купить» ещё раз.' : "Kirish havolasi eskirgan. Saytga qaytib, «Sotib olish»ni qayta bosing.");
+    }
+    return await safeReply(
+      ctx,
+      ru
+        ? 'Вход на сайт StarsJoy для покупки доната.\n\nНажмите «Подтвердить», если это вы сейчас покупаете на сайте. После оплаты код и статус заказа придут сюда.'
+        : "Donat xaridi uchun StarsJoy saytiga kirish.\n\nHozir saytda xarid qilayotgan bo'lsangiz «Tasdiqlash»ni bosing. To'lovdan keyin kod va buyurtma holati shu yerga keladi.",
+      Markup.inlineKeyboard([[Markup.button.callback(ru ? '✅ Подтвердить' : '✅ Tasdiqlash', `dlok_${donatRid}`)]])
+    );
+  }
+
   // Saytdagi "Telegram orqali kirish" (t.me/StarsjoyBot?start=login): yangi kirish havolasi
   // login_stars, login_premium ... — kirishdan keyin o'sha sahifaga qaytadi
   const LOGIN_PAGES = { stars: '/stars', premium: '/premium', gift: '/gift', history: '/history', profile: '/profile', bonus: '/bonus' };
@@ -405,6 +424,23 @@ bot.command('paysupport', async (ctx) => {
 // ===============================
 // "Tekshirish" tugmasi callback
 // ===============================
+// Donat sayti kirishini tasdiqlash (start=dl_<rid> dan keyin)
+bot.action(/^dlok_([A-Za-z0-9_-]{20,32})$/, async (ctx) => {
+  try {
+    const req = await claimDonatLogin(pool, ctx.match[1], ctx.from);
+    const ru = req ? req.lang === 'ru' : (await botLang(ctx.from.id)) === 'ru';
+    await ctx.answerCbQuery(req ? (ru ? 'Готово' : 'Tayyor') : (ru ? 'Ссылка устарела' : 'Havola eskirgan')).catch(() => {});
+    const back = req ? safeReturnUrl(req.return_url, ['starsjoy.uz']) : null;
+    const text = req
+      ? (ru ? '✅ Вы вошли. Вернитесь на сайт, покупка продолжится автоматически.' : "✅ Kirdingiz. Saytga qayting, xarid o'zi davom etadi.")
+      : (ru ? 'Ссылка для входа устарела. Вернитесь на сайт и нажмите «Купить» ещё раз.' : "Kirish havolasi eskirgan. Saytga qaytib, «Sotib olish»ni qayta bosing.");
+    await ctx.editMessageText(text, back ? Markup.inlineKeyboard([[Markup.button.url(ru ? 'Вернуться на сайт' : 'Saytga qaytish', back)]]) : undefined).catch(() => ctx.reply(text).catch(() => {}));
+  } catch (err) {
+    console.error('❌ Donat kirish tasdig\'i:', err.message);
+    await ctx.answerCbQuery('Xato').catch(() => {});
+  }
+});
+
 bot.action('check_subscription', async (ctx) => {
   const userId = ctx.from.id;
   const fullName = ctx.from.first_name;
