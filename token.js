@@ -11,7 +11,7 @@ import { maybeSendDebtNotice } from './modules/notifications/debtNotice.js';
 import { handleSourceStart } from './modules/sources/index.js';
 import { loadSettings } from './modules/settings/index.js';
 import { issueLoginLink } from './modules/webAuth/index.js';
-import { parseDonatLoginPayload, peekDonatLogin, claimDonatLogin, safeReturnUrl } from './modules/donat/tgAuth.js';
+import { parseDonatLoginPayload, peekDonatLogin, claimDonatLogin } from './modules/donat/tgAuth.js';
 import { getUserAppLanguage } from './modules/notifications/orderExpiredMessages.js';
 const { Pool } = pg;
 
@@ -430,11 +430,12 @@ bot.action(/^dlok_([A-Za-z0-9_-]{20,32})$/, async (ctx) => {
     const req = await claimDonatLogin(pool, ctx.match[1], ctx.from);
     const ru = req ? req.lang === 'ru' : (await botLang(ctx.from.id)) === 'ru';
     await ctx.answerCbQuery(req ? (ru ? 'Готово' : 'Tayyor') : (ru ? 'Ссылка устарела' : 'Havola eskirgan')).catch(() => {});
-    const back = req ? safeReturnUrl(req.return_url, ['starsjoy.uz']) : null;
+    // "Saytga qaytish" tugmasi yo'q: telefonda u Telegram ichki brauzerida ochiladi, xarid esa
+    // mijoz boshlagan brauzer oynasida o'zi davom etadi
     const text = req
-      ? (ru ? '✅ Вы вошли. Вернитесь на сайт, покупка продолжится автоматически.' : "✅ Kirdingiz. Saytga qayting, xarid o'zi davom etadi.")
+      ? (ru ? '✅ Вы вошли. Вернитесь в браузер, где открыт сайт: покупка продолжится автоматически.' : "✅ Kirdingiz. Sayt ochiq turgan brauzerga qayting, xarid o'zi davom etadi.")
       : (ru ? 'Ссылка для входа устарела. Вернитесь на сайт и нажмите «Купить» ещё раз.' : "Kirish havolasi eskirgan. Saytga qaytib, «Sotib olish»ni qayta bosing.");
-    await ctx.editMessageText(text, back ? Markup.inlineKeyboard([[Markup.button.url(ru ? 'Вернуться на сайт' : 'Saytga qaytish', back)]]) : undefined).catch(() => ctx.reply(text).catch(() => {}));
+    await ctx.editMessageText(text).catch(() => ctx.reply(text).catch(() => {}));
   } catch (err) {
     console.error('❌ Donat kirish tasdig\'i:', err.message);
     await ctx.answerCbQuery('Xato').catch(() => {});
